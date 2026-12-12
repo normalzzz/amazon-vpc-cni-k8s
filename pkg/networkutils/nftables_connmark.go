@@ -25,6 +25,7 @@ import (
 
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/iptableswrapper"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/nft"
+	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/logger"
 	"github.com/aws/amazon-vpc-cni-k8s/utils/prometheusmetrics"
 	"github.com/coreos/go-iptables/iptables"
 	"github.com/google/nftables"
@@ -158,6 +159,7 @@ func (c *nftConnmark) Setup(exemptCIDRs []string) error {
 	if err := c.nft.Flush(); err != nil {
 		return fmt.Errorf("failed to flush nftable after base chain reconciliation: %w", err)
 	}
+	c.logFlushedRules("chains", table, baseChain, connmarkChain)
 
 	err = c.ensureBaseChainRules(table, baseChain, connmarkChain)
 	if err != nil {
@@ -172,6 +174,7 @@ func (c *nftConnmark) Setup(exemptCIDRs []string) error {
 	if err := c.nft.Flush(); err != nil {
 		return fmt.Errorf("failed to flush nftable after chain rules reconciliation: %w", err)
 	}
+	c.logFlushedRules("rules", table, baseChain, connmarkChain)
 
 	// Cleanup legacy iptables rules once after successful nftables setup
 	if !c.cleanupOnce.Load() {
@@ -181,6 +184,29 @@ func (c *nftConnmark) Setup(exemptCIDRs []string) error {
 		c.cleanupOnce.Store(true)
 	}
 	return nil
+}
+
+// logFlushedRules reads the installed rules in kernel order after a successful flush.
+func (c *nftConnmark) logFlushedRules(stage string, table *nftables.Table, chains ...*nftables.Chain) {
+	if !strings.EqualFold(logger.GetLogLevel(), "debug") {
+		return
+	}
+	for _, chain := range chains {
+		rules, err := c.nft.GetRules(table, chain)
+		if err != nil {
+			log.Debugf("nftables snapshot stage=%s table=%s chain=%s: read failed: %v", stage, table.Name, chain.Name, err)
+			continue
+		}
+		log.Debugf("nftables snapshot stage=%s table=%s chain=%s rules=%d", stage, table.Name, chain.Name, len(rules))
+		for i, rule := range rules {
+			expressions := make([]string, 0, len(rule.Exprs))
+			for _, e := range rule.Exprs {
+				expressions = append(expressions, fmt.Sprintf("%#v", e))
+			}
+			log.Debugf("nftables snapshot stage=%s table=%s chain=%s rule=%d handle=%d exprs=[%s]",
+				stage, table.Name, chain.Name, i+1, rule.Handle, strings.Join(expressions, ", "))
+		}
+	}
 }
 
 // ensureBaseChain creates or recreates the base chain: nft add chain ip aws-cni nat-prerouting '{ type nat hook prerouting priority -90; policy accept; }'

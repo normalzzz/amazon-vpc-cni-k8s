@@ -35,6 +35,7 @@ import (
 )
 
 func TestNftConnmarkSetup(t *testing.T) {
+	t.Setenv("AWS_VPC_K8S_CNI_LOGLEVEL", "DEBUG")
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -67,10 +68,20 @@ func TestNftConnmarkSetup(t *testing.T) {
 	mockNft.EXPECT().ListChain(table, nftBaseChainName).Return(baseChain, nil)
 	mockNft.EXPECT().ListChain(table, nftChainName).Return(nil, syscall.ENOENT)
 	mockNft.EXPECT().AddChain(gomock.Any()).Return(connmarkChain)
-	mockNft.EXPECT().Flush().Return(nil).Times(2)
-	mockNft.EXPECT().GetRules(table, baseChain).Return([]*nftables.Rule{}, nil)
+	gomock.InOrder(
+		mockNft.EXPECT().Flush().Return(nil),
+		// A diagnostic read failure must not interrupt reconciliation.
+		mockNft.EXPECT().GetRules(table, baseChain).Return(nil, syscall.EIO),
+		mockNft.EXPECT().GetRules(table, connmarkChain).Return(nil, nil),
+		mockNft.EXPECT().GetRules(table, baseChain).Return(nil, nil),
+		mockNft.EXPECT().GetRules(table, connmarkChain).Return(nil, nil),
+		mockNft.EXPECT().Flush().Return(nil),
+		mockNft.EXPECT().GetRules(table, baseChain).Return(nil, nil),
+		mockNft.EXPECT().GetRules(table, connmarkChain).Return([]*nftables.Rule{
+			{Handle: 7, Exprs: []expr.Any{&expr.Verdict{Kind: expr.VerdictReturn}}},
+		}, nil),
+	)
 	mockNft.EXPECT().FlushChain(baseChain)
-	mockNft.EXPECT().GetRules(table, connmarkChain).Return([]*nftables.Rule{}, nil)
 	mockNft.EXPECT().InsertRule(gomock.Any()).Return(&nftables.Rule{}).Times(3) // fib rule + 2 CIDRs
 	mockNft.EXPECT().AddRule(gomock.Any()).Return(&nftables.Rule{}).Times(4)    // jump, 2 restore rules, set mark
 
@@ -1012,6 +1023,7 @@ func TestEnsureBaseChainRulesDeletesOnlyStaleRules(t *testing.T) {
 }
 
 func TestNftConnmarkSetup_StaleRulesRemoved(t *testing.T) {
+	t.Setenv("AWS_VPC_K8S_CNI_LOGLEVEL", "INFO")
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
