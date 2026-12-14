@@ -199,14 +199,51 @@ func (c *nftConnmark) logFlushedRules(stage string, table *nftables.Table, chain
 		}
 		log.Debugf("nftables snapshot stage=%s table=%s chain=%s rules=%d", stage, table.Name, chain.Name, len(rules))
 		for i, rule := range rules {
-			expressions := make([]string, 0, len(rule.Exprs))
-			for _, e := range rule.Exprs {
-				expressions = append(expressions, fmt.Sprintf("%#v", e))
-			}
-			log.Debugf("nftables snapshot stage=%s table=%s chain=%s rule=%d handle=%d exprs=[%s]",
-				stage, table.Name, chain.Name, i+1, rule.Handle, strings.Join(expressions, ", "))
+			log.Debugf("nftables snapshot stage=%s table=%s chain=%s rule=%d handle=%d: %s",
+				stage, table.Name, chain.Name, i+1, rule.Handle, c.formatSnapshotRule(rule))
 		}
 	}
+}
+
+// formatSnapshotRule renders the rule forms installed by this backend.
+func (c *nftConnmark) formatSnapshotRule(rule *nftables.Rule) string {
+	counter := ""
+	for _, e := range rule.Exprs {
+		if v, ok := e.(*expr.Counter); ok {
+			counter = fmt.Sprintf("counter packets %d bytes %d", v.Packets, v.Bytes)
+			break
+		}
+	}
+	switch len(rule.Exprs) {
+	case 3:
+		if isFibLocalReturnRule(rule) {
+			return "fib daddr type local return"
+		}
+	case 4:
+		if isJumpRule(rule, nftChainName, c.vethPrefix) {
+			return fmt.Sprintf("iifname %q %s jump %s", c.vethPrefix+"*", counter, nftChainName)
+		}
+		if isSetMarkRule(rule, c.mark) {
+			return fmt.Sprintf("%s ct mark set ct mark | %#x", counter, c.mark)
+		}
+	case 5:
+		if cidr := extractCIDRFromRule(rule); cidr != "" {
+			return fmt.Sprintf("%s ip daddr %s return", counter, cidr)
+		}
+	case 7:
+		if bit, set, ok := classifyRestoreRule(rule, c.mark); ok {
+			if set {
+				return fmt.Sprintf("ct mark & %#x == %#x %s meta mark set meta mark | %#x", bit, bit, counter, bit)
+			}
+			return fmt.Sprintf("ct mark & %#x == 0 %s meta mark set meta mark & %#x", bit, counter, ^bit)
+		}
+	}
+	// Keep unrecognized rules visible when inspecting a previous installation.
+	expressions := make([]string, 0, len(rule.Exprs))
+	for _, e := range rule.Exprs {
+		expressions = append(expressions, fmt.Sprintf("%#v", e))
+	}
+	return "unrecognized rule: " + strings.Join(expressions, ", ")
 }
 
 // ensureBaseChain creates or recreates the base chain: nft add chain ip aws-cni nat-prerouting '{ type nat hook prerouting priority -90; policy accept; }'

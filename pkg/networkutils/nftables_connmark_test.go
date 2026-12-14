@@ -89,6 +89,42 @@ func TestNftConnmarkSetup(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestFormatSnapshotRules(t *testing.T) {
+	mockNft := mock_nft.NewMockClient(gomock.NewController(t))
+	c := &nftConnmark{nft: mockNft, vethPrefix: "eni", mark: 0x80}
+	var lines []string
+	format := func(rule *nftables.Rule) *nftables.Rule {
+		for _, e := range rule.Exprs {
+			if counter, ok := e.(*expr.Counter); ok {
+				counter.Packets, counter.Bytes = 29, 2104
+			}
+		}
+		lines = append(lines, c.formatSnapshotRule(rule))
+		return rule
+	}
+	mockNft.EXPECT().InsertRule(gomock.Any()).DoAndReturn(format).Times(2)
+	mockNft.EXPECT().AddRule(gomock.Any()).DoAndReturn(format).Times(4)
+	table := &nftables.Table{Name: nftTableName}
+	base := &nftables.Chain{Name: nftBaseChainName}
+	chain := &nftables.Chain{Name: nftChainName}
+	_, cidr, err := net.ParseCIDR("172.31.0.0/16")
+	require.NoError(t, err)
+	c.addFibLocalReturnRule(table, base)
+	c.addJumpRule(table, base, chain)
+	c.addRestoreRules(table, base)
+	c.insertCIDRReturnRule(table, chain, cidr)
+	c.addSetMarkRule(table, chain)
+	assert.Equal(t, []string{
+		"fib daddr type local return",
+		"iifname \"eni*\" counter packets 29 bytes 2104 jump snat-mark",
+		"ct mark & 0x80 == 0 counter packets 29 bytes 2104 meta mark set meta mark & 0xffffff7f",
+		"ct mark & 0x80 == 0x80 counter packets 29 bytes 2104 meta mark set meta mark | 0x80",
+		"counter packets 29 bytes 2104 ip daddr 172.31.0.0/16 return",
+		"counter packets 29 bytes 2104 ct mark set ct mark | 0x80",
+	}, lines)
+	assert.Contains(t, c.formatSnapshotRule(&nftables.Rule{Exprs: []expr.Any{&expr.Limit{}}}), "unrecognized rule: &expr.Limit")
+}
+
 func TestNftConnmarkSetup_FlushError(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
